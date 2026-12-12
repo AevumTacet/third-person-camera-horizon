@@ -7,19 +7,37 @@
 use std::sync::Mutex;
 
 use mod_api::{
-    self, CameraDistanceEvent, CameraPoseEvent, CameraType, ClientHost, CrosshairTarget, Hooks,
-    RenderGuiPostEvent, SettingSpec,
+    self, CameraDistanceEvent, CameraPoseEvent, CameraType, ClientHost, ClientTickPostEvent,
+    CrosshairTarget, EntityRef, Hooks, RenderLevelStage, RenderLevelStageEvent, SettingSpec,
+    WorldDepth, WorldLine,
 };
 
 /// Attempted fractions of the requested lateral offset, safest last.
 const OFFSET_STEPS: [f64; 4] = [1.0, 0.66, 0.33, 0.0];
 
-/// Aim samples of the last two ticks, for frame interpolation.
+/// How far past the interaction reach to look for entities under the eye ray.
+const ENTITY_TRACE: f64 = 32.0;
+const ENTITY_MARGIN: f64 = 2.0;
+
+/// Segments used to fade the eye ray toward its end.
+const FADE_SEGMENTS: usize = 48;
+
+/// Marker just before the impact point, in blocks.
+const RAY_TIP_GAP: f64 = 0.10;
+const RAY_TIP_SCALE: f64 = 0.015;
+
+/// Eye samples of the last two ticks, for frame interpolation.
 #[derive(Default)]
 struct AimState {
     initialized: bool,
     eye: [f64; 3],
     previous_eye: [f64; 3],
+}
+
+/// What the eyes aim at: a point on the target plane and its normal.
+struct AimTarget {
+    point: [f64; 3],
+    normal: [f64; 3],
 }
 
 #[derive(Default)]
@@ -35,11 +53,47 @@ impl Hooks for Mod {
             "third_person_camera.setting.enabled",
             true,
         ));
-        let _ = r.register_setting(SettingSpec::toggle(
-            "crosshair",
-            "third_person_camera.setting.crosshair",
-            true,
-        ));
+        let _ = r.register_setting(
+            SettingSpec::toggle("point", "third_person_camera.setting.point", true)
+                .tooltip("third_person_camera.setting.point.tooltip"),
+        );
+        let _ = r.register_setting(
+            SettingSpec::toggle("ray", "third_person_camera.setting.ray", true)
+                .tooltip("third_person_camera.setting.ray.tooltip"),
+        );
+        let _ = r.register_setting(
+            SettingSpec::range(
+                "ray_width",
+                "third_person_camera.setting.ray_width",
+                1.0,
+                6.0,
+                1.0,
+                3.0,
+            )
+            .tooltip("third_person_camera.setting.ray_width.tooltip"),
+        );
+        let _ = r.register_setting(
+            SettingSpec::range(
+                "ray_opacity",
+                "third_person_camera.setting.ray_opacity",
+                0.05,
+                1.0,
+                0.05,
+                0.15,
+            )
+            .tooltip("third_person_camera.setting.ray_opacity.tooltip"),
+        );
+        let _ = r.register_setting(
+            SettingSpec::range(
+                "point_opacity",
+                "third_person_camera.setting.point_opacity",
+                0.05,
+                1.0,
+                0.05,
+                0.20,
+            )
+            .tooltip("third_person_camera.setting.point_opacity.tooltip"),
+        );
         let _ = r.register_setting(
             SettingSpec::range(
                 "camera_distance",
@@ -66,7 +120,7 @@ impl Hooks for Mod {
                 "lateral_offset",
                 "third_person_camera.setting.lateral_offset",
                 0.0,
-                1.5,
+                3.0,
                 0.05,
                 0.45,
             )
@@ -82,17 +136,6 @@ impl Hooks for Mod {
                 0.15,
             )
             .tooltip("third_person_camera.setting.vertical_offset.tooltip"),
-        );
-        let _ = r.register_setting(
-            SettingSpec::range(
-                "crosshair_opacity",
-                "third_person_camera.setting.crosshair_opacity",
-                0.0,
-                1.0,
-                0.05,
-                1.0,
-            )
-            .tooltip("third_person_camera.setting.crosshair_opacity.tooltip"),
         );
     }
 
@@ -136,93 +179,378 @@ impl Hooks for Mod {
             }
         }
     }
-    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        let player = host.local_player();
+        let eye = player.and_then(|player| player.entity().eye_position(host));
+        let Ok(mut state) = self.aim.lock() else {
+            return;
+        };
+        match eye {
+            Some(eye) => {
+                if state.initialized {
+                    state.previous_eye = state.eye;
+                } else {
+                    state.initialized = true;
+                    state.previous_eye = eye;
+                }
+                state.eye = eye;
+            }
+            None => state.initialized = false,
+        }
+    }
+
+    fn render_level_stage(&self, host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
+        if event.stage != RenderLevelStage::AfterLevel {
+            return;
+        }
         if !host.setting_bool("enabled").unwrap_or(true)
-            || !host.setting_bool("crosshair").unwrap_or(true)
             || host.camera_type() != CameraType::ThirdPersonBack
         {
             return;
         }
+        let show_ray = host.setting_bool("ray").unwrap_or(true);
+        let show_point = host.setting_bool("point").unwrap_or(true);
+        if !show_ray && !show_point {
+            return;
+        }
 
-        let [width, height] = event.draw.size();
-        let Some(screen) = self.aim_screen(host, [width, height]) else {
+        let Some(entity) = host.local_player().map(|player| player.entity()) else {
             return;
         };
-        let opacity = host
-            .setting_f64("crosshair_opacity")
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        let color = ((opacity * 255.0).round() as u32) << 24 | 0x00FF_FFFF;
-        event
-            .draw
-            .fill([screen[0] - 5.0, screen[1] - 0.5, 10.0, 1.0], color);
-        event
-            .draw
-            .fill([screen[0] - 0.5, screen[1] - 5.0, 1.0, 10.0], color);
-    }
-}
-
-impl Mod {
-    /// Where to draw the crosshair: the exact aim point, with the eye and the
-    /// hit distance interpolated between the last two ticks so it moves with
-    /// the camera instead of stepping at tick rate.
-    fn aim_screen(&self, host: &dyn ClientHost, size: [f32; 2]) -> Option<[f32; 2]> {
-        let camera = host.camera()?;
-        let entity = host.local_player()?.entity();
-        let eye = entity.eye_position(host)?;
-        let dir = entity.view_vector(host)?;
-        let raw = aim_distance(host, eye, dir)?;
-        let partial = f64::from(camera.partial_tick).clamp(0.0, 1.0);
-
-        let (origin, distance) = {
-            let mut state = self.aim.lock().ok()?;
-            if !state.initialized {
-                state.initialized = true;
-                state.eye = eye;
-                state.previous_eye = eye;
-            } else if state.eye != eye {
-                state.previous_eye = state.eye;
-                state.eye = eye;
-            }
-
-            let origin = [
-                state.previous_eye[0] + (state.eye[0] - state.previous_eye[0]) * partial,
-                state.previous_eye[1] + (state.eye[1] - state.previous_eye[1]) * partial,
-                state.previous_eye[2] + (state.eye[2] - state.previous_eye[2]) * partial,
-            ];
-            // The raycast is from the current tick's eye; shift its distance
-            // along the view to match the interpolated eye.
-            let shift = (state.eye[0] - origin[0]) * dir[0]
-                + (state.eye[1] - origin[1]) * dir[1]
-                + (state.eye[2] - origin[2]) * dir[2];
-            (origin, raw + shift)
+        let Some(eye) = entity.eye_position(host) else {
+            return;
         };
+        let Some(dir) = entity.view_vector(host) else {
+            return;
+        };
+        let partial = f64::from(event.view.partial_tick).clamp(0.0, 1.0);
+        let target = aim_target(host, eye, dir, partial);
+        let origin = match self.aim.lock() {
+            Ok(state) if state.initialized => lerp3(state.previous_eye, state.eye, partial),
+            _ => eye,
+        };
+        let depth = face_depth(target.normal, target.point, origin, dir);
+        let full = depth - 0.02;
+        if full <= 0.05 {
+            return;
+        }
 
-        let point = [
-            origin[0] + dir[0] * distance,
-            origin[1] + dir[1] * distance,
-            origin[2] + dir[2] * distance,
-        ];
-        let ndc = host.project(point)?;
-        Some([
-            (ndc[0] + 1.0) * 0.5 * size[0],
-            (1.0 - ndc[1]) * 0.5 * size[1],
-        ])
+        let width = host.setting_f64("ray_width").unwrap_or(3.0).clamp(1.0, 6.0) as f32;
+        let opacity = host
+            .setting_f64("ray_opacity")
+            .unwrap_or(0.15)
+            .clamp(0.05, 1.0);
+        let point_opacity = host
+            .setting_f64("point_opacity")
+            .unwrap_or(0.20)
+            .clamp(0.05, 1.0);
+        let mut lines = Vec::with_capacity(FADE_SEGMENTS + 3);
+
+        if show_ray && opacity > 0.0 {
+            // First half solid, second half fading to transparent at the cut.
+            let mid = full * 0.5;
+            let fade = full - mid;
+            let solid = argb(opacity);
+            lines.push(WorldLine::new(
+                origin,
+                along(origin, dir, mid),
+                solid,
+                width,
+                WorldDepth::Tested,
+            ));
+            for index in 0..FADE_SEGMENTS {
+                let start = index as f64 / FADE_SEGMENTS as f64;
+                let end = (index + 1) as f64 / FADE_SEGMENTS as f64;
+                let from = along(origin, dir, mid + fade * start);
+                let to = along(origin, dir, mid + fade * end);
+                let color = argb(opacity * (1.0 - start));
+                lines.push(WorldLine::new(from, to, color, width, WorldDepth::Tested));
+            }
+        }
+
+        if show_point {
+            // Screen-aligned cross just before the impact point.
+            let tip = (full - RAY_TIP_GAP).max(0.0);
+            if tip > 0.02 {
+                let point_color = argb(point_opacity);
+                let mut right = normalize(cross(dir, [0.0, 1.0, 0.0]));
+                if right == [0.0, 0.0, 0.0] {
+                    right = [1.0, 0.0, 0.0];
+                }
+                let up = normalize(cross(right, dir));
+                let arm = (RAY_TIP_SCALE * tip).clamp(0.04, 0.30);
+                let center = along(origin, dir, tip);
+                let point_width = width + 1.0;
+                let arm_right = [right[0] * arm, right[1] * arm, right[2] * arm];
+                let arm_up = [up[0] * arm, up[1] * arm, up[2] * arm];
+                lines.push(WorldLine::new(
+                    [
+                        center[0] - arm_right[0],
+                        center[1] - arm_right[1],
+                        center[2] - arm_right[2],
+                    ],
+                    [
+                        center[0] + arm_right[0],
+                        center[1] + arm_right[1],
+                        center[2] + arm_right[2],
+                    ],
+                    point_color,
+                    point_width,
+                    WorldDepth::Tested,
+                ));
+                lines.push(WorldLine::new(
+                    [
+                        center[0] - arm_up[0],
+                        center[1] - arm_up[1],
+                        center[2] - arm_up[2],
+                    ],
+                    [
+                        center[0] + arm_up[0],
+                        center[1] + arm_up[1],
+                        center[2] + arm_up[2],
+                    ],
+                    point_color,
+                    point_width,
+                    WorldDepth::Tested,
+                ));
+            }
+        }
+
+        let _ = event.draw.lines(&lines);
     }
 }
 
-/// Distance along the eye ray to what the eyes aim at.
-fn aim_distance(host: &dyn ClientHost, eye: [f64; 3], dir: [f64; 3]) -> Option<f64> {
-    let point = match host.crosshair_target() {
-        Some(CrosshairTarget::Entity { point, .. }) => point,
-        Some(CrosshairTarget::Block { hit, .. }) => hit.point,
-        _ => match host.raycast(1024.0) {
-            Some(hit) => [hit.x, hit.y, hit.z],
-            None => return Some(64.0),
-        },
+/// The plane or entity the eyes aim at.
+fn aim_target(host: &dyn ClientHost, eye: [f64; 3], dir: [f64; 3], partial: f64) -> AimTarget {
+    if let Some(target) = host.crosshair_target() {
+        match target {
+            CrosshairTarget::Entity { entity, point } => {
+                let point = interpolate_point(host, entity, point, partial);
+                return entity_target(point, dir);
+            }
+            CrosshairTarget::Block { hit, .. } => {
+                let normal = if hit.face == [0, 0, 0] {
+                    neg(dir)
+                } else {
+                    [
+                        f64::from(hit.face[0]),
+                        f64::from(hit.face[1]),
+                        f64::from(hit.face[2]),
+                    ]
+                };
+                let block = AimTarget {
+                    point: hit.point,
+                    normal,
+                };
+                let depth = dot3(sub3(hit.point, eye), dir);
+                return choose_target(host, eye, dir, Some((block, depth)), partial);
+            }
+            _ => {}
+        }
+    }
+
+    let block = host.raycast(1024.0).map(|hit| {
+        let point = [hit.x, hit.y, hit.z];
+        let depth = dot3(sub3(point, eye), dir);
+        let target = AimTarget {
+            point,
+            normal: neg(dir),
+        };
+        (target, depth)
+    });
+    choose_target(host, eye, dir, block, partial)
+}
+
+/// The nearest of a block target and an entity traced along the eye ray.
+fn choose_target(
+    host: &dyn ClientHost,
+    eye: [f64; 3],
+    dir: [f64; 3],
+    block: Option<(AimTarget, f64)>,
+    partial: f64,
+) -> AimTarget {
+    if let Some((depth, _)) = nearest_entity(host, eye, dir, partial) {
+        if block
+            .as_ref()
+            .is_none_or(|(_, block_depth)| depth < *block_depth)
+        {
+            return AimTarget {
+                point: along(eye, dir, depth),
+                normal: neg(dir),
+            };
+        }
+    }
+
+    block.map(|(target, _)| target).unwrap_or(AimTarget {
+        point: along(eye, dir, 64.0),
+        normal: neg(dir),
+    })
+}
+
+fn interpolate_point(
+    host: &dyn ClientHost,
+    entity: EntityRef,
+    point: [f64; 3],
+    partial: f64,
+) -> [f64; 3] {
+    let Some(velocity) = entity.velocity(host) else {
+        return point;
     };
-    let offset = [point[0] - eye[0], point[1] - eye[1], point[2] - eye[2]];
-    Some(offset[0] * dir[0] + offset[1] * dir[1] + offset[2] * dir[2])
+    let back = 1.0 - partial;
+    [
+        point[0] - velocity[0] * back,
+        point[1] - velocity[1] * back,
+        point[2] - velocity[2] * back,
+    ]
+}
+
+fn entity_target(point: [f64; 3], dir: [f64; 3]) -> AimTarget {
+    AimTarget {
+        point,
+        normal: neg(dir),
+    }
+}
+
+/// The nearest entity box crossed by the eye ray within `ENTITY_TRACE`.
+fn nearest_entity(
+    host: &dyn ClientHost,
+    eye: [f64; 3],
+    dir: [f64; 3],
+    partial: f64,
+) -> Option<(f64, EntityRef)> {
+    let local = host.local_player()?.entity();
+    let level = local.level(host)?;
+    let end = along(eye, dir, ENTITY_TRACE);
+    let (min, max) = segment_box(eye, end, ENTITY_MARGIN);
+    let candidates = level.entities_in(host, min, max)?;
+
+    let mut best: Option<(f64, EntityRef)> = None;
+    for entity in candidates {
+        if entity.id() == local.id() {
+            continue;
+        }
+        let Some([mut min, mut max]) = entity.bounding_box(host) else {
+            continue;
+        };
+        if let Some(velocity) = entity.velocity(host) {
+            let back = 1.0 - partial;
+            for axis in 0..3 {
+                let shift = velocity[axis] * back;
+                min[axis] -= shift;
+                max[axis] -= shift;
+            }
+        }
+        if let Some(depth) = ray_box(eye, dir, min, max, ENTITY_TRACE)
+            && best.is_none_or(|(best, _)| depth < best)
+        {
+            best = Some((depth, entity));
+        }
+    }
+    best
+}
+
+fn segment_box(from: [f64; 3], to: [f64; 3], margin: f64) -> ([f64; 3], [f64; 3]) {
+    let mut min = [0.0; 3];
+    let mut max = [0.0; 3];
+    for axis in 0..3 {
+        min[axis] = from[axis].min(to[axis]) - margin;
+        max[axis] = from[axis].max(to[axis]) + margin;
+    }
+    (min, max)
+}
+
+/// The entry distance of a ray into an axis-aligned box, if it crosses it.
+fn ray_box(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    min: [f64; 3],
+    max: [f64; 3],
+    max_distance: f64,
+) -> Option<f64> {
+    let mut near: f64 = 0.0;
+    let mut far: f64 = max_distance;
+    for axis in 0..3 {
+        if dir[axis].abs() < 1e-8 {
+            if origin[axis] < min[axis] || origin[axis] > max[axis] {
+                return None;
+            }
+            continue;
+        }
+        let inverse = 1.0 / dir[axis];
+        let mut first = (min[axis] - origin[axis]) * inverse;
+        let mut second = (max[axis] - origin[axis]) * inverse;
+        if first > second {
+            std::mem::swap(&mut first, &mut second);
+        }
+        near = near.max(first);
+        far = far.min(second);
+        if near > far {
+            return None;
+        }
+    }
+    (near > 0.0).then_some(near)
+}
+
+fn neg(value: [f64; 3]) -> [f64; 3] {
+    [-value[0], -value[1], -value[2]]
+}
+
+/// Distance along the eye ray to the target plane.
+fn face_depth(normal: [f64; 3], point: [f64; 3], eye: [f64; 3], dir: [f64; 3]) -> f64 {
+    let denominator = dot3(normal, dir);
+    let depth = if denominator.abs() > 1e-4 {
+        dot3(normal, sub3(point, eye)) / denominator
+    } else {
+        dot3(sub3(point, eye), dir)
+    };
+    depth.clamp(0.05, 2048.0)
+}
+
+fn lerp3(from: [f64; 3], to: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        from[0] + (to[0] - from[0]) * t,
+        from[1] + (to[1] - from[1]) * t,
+        from[2] + (to[2] - from[2]) * t,
+    ]
+}
+
+fn along(origin: [f64; 3], dir: [f64; 3], distance: f64) -> [f64; 3] {
+    [
+        origin[0] + dir[0] * distance,
+        origin[1] + dir[1] * distance,
+        origin[2] + dir[2] * distance,
+    ]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(value: [f64; 3]) -> [f64; 3] {
+    let length = dot3(value, value).sqrt();
+    if length < 1e-6 {
+        [0.0; 3]
+    } else {
+        [value[0] / length, value[1] / length, value[2] / length]
+    }
+}
+
+/// Packed ARGB from an opacity in `0..=1`, white.
+fn argb(opacity: f64) -> u32 {
+    ((opacity.clamp(0.0, 1.0) * 255.0).round() as u32) << 24 | 0x00FF_FFFF
 }
 
 /// Whether `pos` lies inside any collision box of its block.

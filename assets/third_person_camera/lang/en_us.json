@@ -1,6 +1,11 @@
 {
   "third_person_camera.setting.enabled": "Over-the-shoulder camera",
-  "third_person_camera.setting.crosshair": "Crosshair in third person",
+  "third_person_camera.setting.point": "Impact point",
+  "third_person_camera.setting.point.tooltip": "Draw a marker where the eye ray hits.",
+  "third_person_camera.setting.ray": "Eye ray",
+  "third_person_camera.setting.ray.tooltip": "Draw the aim ray from the player's eyes into the world.",
+  "third_person_camera.setting.ray_width": "Eye ray width",
+  "third_person_camera.setting.ray_width.tooltip": "Width of the eye ray in pixels. The impact point is one pixel wider.",
   "third_person_camera.setting.camera_distance": "Camera distance",
   "third_person_camera.setting.camera_distance.tooltip": "Distance from the player, in blocks.",
   "third_person_camera.setting.shoulder": "Shoulder",
@@ -11,6 +16,8 @@
   "third_person_camera.setting.lateral_offset.tooltip": "Sideways distance from the vanilla camera, in blocks.",
   "third_person_camera.setting.vertical_offset": "Vertical offset",
   "third_person_camera.setting.vertical_offset.tooltip": "Upward shift from the vanilla camera, in blocks.",
-  "third_person_camera.setting.crosshair_opacity": "Crosshair opacity",
-  "third_person_camera.setting.crosshair_opacity.tooltip": "Opacity of the third-person crosshair, 0 to 1."
+  "third_person_camera.setting.ray_opacity": "Eye ray opacity",
+  "third_person_camera.setting.ray_opacity.tooltip": "Opacity of the eye ray, 0.05 to 1.",
+  "third_person_camera.setting.point_opacity": "Impact point opacity",
+  "third_person_camera.setting.point_opacity.tooltip": "Opacity of the impact point, 0.05 to 1."
 }

@@ -1,8 +1,8 @@
 id = "third_person_camera"
 name = "Third Person Camera"
-version = "0.1.0"
+version = "0.2.0"
 description = "Configurable over-the-shoulder third-person camera."
-authors = []
+authors = ["AevumTacet"]
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins, beside data/ and assets/.
 api = "0.2"
 side = "client"
