@@ -1,0 +1,16 @@
+{
+  "third_person_camera.setting.enabled": "Over-the-shoulder camera",
+  "third_person_camera.setting.crosshair": "Crosshair in third person",
+  "third_person_camera.setting.camera_distance": "Camera distance",
+  "third_person_camera.setting.camera_distance.tooltip": "Distance from the player, in blocks.",
+  "third_person_camera.setting.shoulder": "Shoulder",
+  "third_person_camera.shoulder.left": "Left",
+  "third_person_camera.shoulder.center": "Center",
+  "third_person_camera.shoulder.right": "Right",
+  "third_person_camera.setting.lateral_offset": "Lateral offset",
+  "third_person_camera.setting.lateral_offset.tooltip": "Sideways distance from the vanilla camera, in blocks.",
+  "third_person_camera.setting.vertical_offset": "Vertical offset",
+  "third_person_camera.setting.vertical_offset.tooltip": "Upward shift from the vanilla camera, in blocks.",
+  "third_person_camera.setting.crosshair_opacity": "Crosshair opacity",
+  "third_person_camera.setting.crosshair_opacity.tooltip": "Opacity of the third-person crosshair, 0 to 1."
+}
